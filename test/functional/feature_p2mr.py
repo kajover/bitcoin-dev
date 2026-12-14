@@ -544,6 +544,7 @@ class P2MRTest(BitcoinTestFramework):
         valid = []
         for tree, cases in ((self.tree, self.make_cases()), (self.codesep_tree, self.make_codesep_cases())):
             self.check_cases(tree, cases, vectors, valid)
+        self.check_multi_input(vectors, valid)
         assert_equal(node.getrawmempool(), [])
         self.log.info(f"Mine the {len(valid)} valid spends, {sum(tx.get_weight() for tx in valid)} weight units")
         self.mine(valid)
@@ -554,6 +555,76 @@ class P2MRTest(BitcoinTestFramework):
         if dump_dir:
             with open(os.path.join(dump_dir, "p2mr_script_vectors.json"), "w") as f:
                 json.dump(vectors, f, indent=0)
+
+    def check_multi_input(self, vectors, valid):
+        """Check spends of two inputs, where the signature hashes see both of them and the outputs."""
+        node = self.nodes[0]
+        self.log.info("Check spends of two inputs")
+        ecc_leaf = self.tree.leaves["ecc_p521"]
+        pqc_leaf = self.tree.leaves["pqc_shrincs"]
+        funded = self.fund([self.tree.scriptPubKey] * 4)
+        self.confirm()
+        spent = [out for _, out in funded]
+
+        def make_tx(outpoints, n_outputs):
+            tx = CTransaction()
+            tx.version = 2
+            tx.vin = [CTxIn(outpoint, nSequence=0xfffffffd) for outpoint in outpoints]
+            tx.vout = [CTxOut(AMOUNT - FEE - i, self.wallet.get_output_script()) for i in range(n_outputs)]
+            return tx
+
+        def sighash(tx, spent_list, hash_type, index, leaf, key_version=0):
+            return p2mr_sighash(tx, spent_list, hash_type, index, leaf, key_version=key_version)
+
+        def set_witness(tx, sigs, leaves):
+            tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
+            for wit, sig, leaf in zip(tx.wit.vtxinwit, sigs, leaves):
+                wit.scriptWitness.stack = [sig, bytes(leaf.script), p2mr_control_block(leaf)]
+
+        def add_rows(name, tx, spent_list, leaves, errors):
+            for index, (leaf, error) in enumerate(zip(leaves, errors)):
+                vectors.append({
+                    "comment": f"{name}, input {index}",
+                    "tx": tx.serialize().hex(),
+                    "prevout": spent_list[index].serialize().hex(),
+                    "error": error,
+                    "standard_error": error,
+                    "ecc": leaf is ecc_leaf,
+                    "input": index,
+                    "prevouts": [out.serialize().hex() for out in spent_list],
+                })
+
+        # A: input 0 signs its own output alone, input 1 signs its own output and drops the
+        # shared hashes, and so the other input.
+        spent_a = spent[:2]
+        tx_a = make_tx([funded[0][0], funded[1][0]], 2)
+        sig0 = sign_ecc(self.p521_seckey1, sighash(tx_a, spent_a, SIGHASH_SINGLE, 0, ecc_leaf), SIGHASH_SINGLE)
+        hash_type = SIGHASH_SINGLE | SIGHASH_ANYONECANPAY
+        sig1 = sign_pqc_shrincs(self.shrincs1, sighash(tx_a, spent_a, hash_type, 1, pqc_leaf, KEY_TYPE_SHRINCS), hash_type)
+        set_witness(tx_a, [sig0, sig1], [ecc_leaf, pqc_leaf])
+        leaves_a = [ecc_leaf, pqc_leaf]
+        add_rows("two inputs, SIGHASH_SINGLE and SIGHASH_SINGLE|ANYONECANPAY", tx_a, spent_a, leaves_a, [None, None])
+        assert_equal(node.testmempoolaccept([tx_a.serialize().hex()])[0]["allowed"], True)
+        valid.append(tx_a)
+
+        # The same with the outputs swapped: each signature covers the output at its own index.
+        tx_swapped = CTransaction(tx_a)
+        tx_swapped.vout = tx_a.vout[::-1]
+        add_rows("two inputs, outputs swapped", tx_swapped, spent_a, leaves_a, [ERR_P521, ERR_SHRINCS])
+        # The mempool reports the first failing input, a block the second one.
+        self.check_invalid(tx_swapped, ERR_SHRINCS, ERR_P521)
+
+        # B: one output for two inputs. The second input asks for SIGHASH_SINGLE, which has no
+        # output to cover at its index, so the node refuses the hash type before it verifies
+        # the signature. Its message does not matter, so it signs the one of the first input.
+        spent_b = spent[2:]
+        tx_b = make_tx([funded[2][0], funded[3][0]], 1)
+        msg = sighash(tx_b, spent_b, SIGHASH_ALL, 0, ecc_leaf)
+        sig_all = sign_ecc(self.p521_seckey1, msg, SIGHASH_ALL)
+        sig_single = sign_ecc(self.p521_seckey1, msg, SIGHASH_SINGLE)
+        set_witness(tx_b, [sig_all, sig_single], [ecc_leaf, ecc_leaf])
+        add_rows("two inputs, one output, SIGHASH_SINGLE of the second input", tx_b, spent_b, [ecc_leaf, ecc_leaf], [None, ERR_HASHTYPE])
+        self.check_invalid(tx_b, ERR_HASHTYPE)
 
     def check_cases(self, tree, cases, vectors, valid):
         """Check spends of the leaves of a tree against the mempool, and the invalid ones in blocks."""
