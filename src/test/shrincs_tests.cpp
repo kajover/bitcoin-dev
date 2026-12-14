@@ -186,4 +186,47 @@ BOOST_AUTO_TEST_CASE(malformed_input)
     BOOST_CHECK(!shrincs::Verify(msg, std::vector<unsigned char>(548), std::vector<unsigned char>(256), pubkey));
 }
 
+// The hypertree of a stateless signature has five layers. Each ends with nine
+// 16-byte siblings, the one next to the leaf first. Exchanging two neighbours,
+// or reversing all nine, in one layer leaves the same values in the same
+// signature size, but the hashes along the path change, so the signature must
+// stop verifying.
+BOOST_AUTO_TEST_CASE(stateless_sibling_order)
+{
+    constexpr size_t NODE{16}, LAYERS{5}, HEIGHT{9}, LAYER_SIZE{35 * NODE + HEIGHT * NODE};
+    const UniValue vectors{read_json(json_tests::shrincs_vectors)};
+    size_t exchanged{0}, reversed{0};
+    for (const UniValue& vec : vectors.getValues()) {
+        if (!vec["valid"].get_bool()) continue;
+        const auto pubkey{ParseHex(vec["pubkey"].get_str())};
+        const auto msg{ParseHex(vec["msg"].get_str())};
+        const auto ctx{ParseHex(vec["ctx"].get_str())};
+        const auto sig{ParseHex(vec["sig"].get_str())};
+        if (sig[0] != shrincs::STATELESS_INDICATOR) continue;
+        BOOST_REQUIRE(shrincs::Verify(msg, sig, ctx, pubkey));
+        for (size_t layer = 0; layer < LAYERS; ++layer) {
+            // The hypertree is the end of the signature, and the siblings the end of each layer.
+            const size_t first{sig.size() - (LAYERS - layer) * LAYER_SIZE + 35 * NODE};
+            for (size_t i = 0; i + 1 < HEIGHT; ++i) {
+                auto bad{sig};
+                const auto at{bad.begin() + first + i * NODE};
+                if (std::equal(at, at + NODE, at + NODE)) continue;
+                std::swap_ranges(at, at + NODE, at + NODE);
+                BOOST_CHECK_MESSAGE(!shrincs::Verify(msg, bad, ctx, pubkey), vec["comment"].get_str() << ", layer " << layer << ", siblings " << i << " and " << i + 1);
+                ++exchanged;
+            }
+            auto bad{sig};
+            for (size_t i = 0; i < HEIGHT / 2; ++i) {
+                std::swap_ranges(bad.begin() + first + i * NODE, bad.begin() + first + (i + 1) * NODE, bad.begin() + first + (HEIGHT - 1 - i) * NODE);
+            }
+            if (bad != sig) {
+                BOOST_CHECK_MESSAGE(!shrincs::Verify(msg, bad, ctx, pubkey), vec["comment"].get_str() << ", layer " << layer << ", siblings reversed");
+                ++reversed;
+            }
+        }
+    }
+    BOOST_CHECK_GE(exchanged, 100U);
+    BOOST_CHECK_GE(reversed, 10U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
