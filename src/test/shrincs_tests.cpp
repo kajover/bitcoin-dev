@@ -12,6 +12,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <iterator>
 #include <utility>
 #include <vector>
@@ -127,6 +128,46 @@ BOOST_AUTO_TEST_CASE(signature_size)
         const auto sig{ParseHex(vec["sig"].get_str())};
         BOOST_CHECK_EQUAL(shrincs::SignatureSize(sig[0]), sig.size());
     }
+}
+
+// A stateful signature ends with one 16-byte sibling for each level of the tree,
+// the one next to the leaf first. Exchanging two neighbours, or reversing all of
+// them, leaves the same values in the same signature size, but the hashes
+// along the path change, so the signature must stop verifying.
+BOOST_AUTO_TEST_CASE(stateful_sibling_order)
+{
+    constexpr size_t NODE{16};
+    const UniValue vectors{read_json(json_tests::shrincs_vectors)};
+    size_t exchanged{0}, reversed{0};
+    for (const UniValue& vec : vectors.getValues()) {
+        if (!vec["valid"].get_bool()) continue;
+        const auto pubkey{ParseHex(vec["pubkey"].get_str())};
+        const auto msg{ParseHex(vec["msg"].get_str())};
+        const auto ctx{ParseHex(vec["ctx"].get_str())};
+        const auto sig{ParseHex(vec["sig"].get_str())};
+        if (sig[0] == shrincs::STATELESS_INDICATOR) continue;
+        BOOST_REQUIRE(shrincs::Verify(msg, sig, ctx, pubkey));
+        const size_t depth{size_t{shrincs::STATELESS_INDICATOR} - sig[0]};
+        const size_t first{sig.size() - depth * NODE};
+        for (size_t i = 0; i + 1 < depth; ++i) {
+            auto bad{sig};
+            const auto at{bad.begin() + first + i * NODE};
+            if (std::equal(at, at + NODE, at + NODE)) continue;
+            std::swap_ranges(at, at + NODE, at + NODE);
+            BOOST_CHECK_MESSAGE(!shrincs::Verify(msg, bad, ctx, pubkey), vec["comment"].get_str() << ", siblings " << i << " and " << i + 1);
+            ++exchanged;
+        }
+        auto bad{sig};
+        for (size_t i = 0; i < depth / 2; ++i) {
+            std::swap_ranges(bad.begin() + first + i * NODE, bad.begin() + first + (i + 1) * NODE, bad.begin() + first + (depth - 1 - i) * NODE);
+        }
+        if (bad != sig) {
+            BOOST_CHECK_MESSAGE(!shrincs::Verify(msg, bad, ctx, pubkey), vec["comment"].get_str() << ", siblings reversed");
+            ++reversed;
+        }
+    }
+    BOOST_CHECK_GE(exchanged, 100U);
+    BOOST_CHECK_GE(reversed, 10U);
 }
 
 BOOST_AUTO_TEST_CASE(malformed_input)
