@@ -336,4 +336,33 @@ BOOST_AUTO_TEST_CASE(dummy_checker_p2mr)
     }
 }
 
+/** The signature message of a PQC leaf has an explicit hash type: SIGHASH_DEFAULT is not valid. */
+BOOST_AUTO_TEST_CASE(sighash_pqc_hash_type)
+{
+    CMutableTransaction mtx;
+    mtx.vin.resize(1);
+    mtx.vin[0].scriptWitness.stack = {{0x01}};
+    mtx.vout.emplace_back(0, CScript{} << OP_TRUE);
+    const CTransaction tx{mtx};
+    CTxOut prevout{1000, CScript{} << OP_2 << std::vector<unsigned char>(32, 0x01)};
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::vector<CTxOut>{prevout});
+    ScriptExecutionData execdata;
+    execdata.m_annex_init = true;
+    execdata.m_annex_present = false;
+    execdata.m_tapleaf_hash_init = true;
+    execdata.m_tapleaf_hash = uint256::ONE;
+    execdata.m_codeseparator_pos_init = true;
+    execdata.m_codeseparator_pos = 0xFFFFFFFF;
+    uint256 sighash;
+    for (const uint8_t key_version : {P2MR_PQC_KEY_SHRINCS, P2MR_PQC_KEY_HYBRID, P2MR_PQC_KEY_HYBRID_SECP256K1}) {
+        BOOST_CHECK(!SignatureHashSchnorr(sighash, execdata, tx, 0, SIGHASH_DEFAULT, SigVersion::P2MR_PQC, txdata, MissingDataBehavior::ASSERT_FAIL, key_version));
+        for (const uint8_t hash_type : {uint8_t{SIGHASH_ALL}, uint8_t{SIGHASH_NONE}, uint8_t{SIGHASH_SINGLE}, uint8_t{SIGHASH_ALL | SIGHASH_ANYONECANPAY}}) {
+            BOOST_CHECK(SignatureHashSchnorr(sighash, execdata, tx, 0, hash_type, SigVersion::P2MR_PQC, txdata, MissingDataBehavior::ASSERT_FAIL, key_version));
+        }
+    }
+    // The ECC leaf version keeps SIGHASH_DEFAULT.
+    BOOST_CHECK(SignatureHashSchnorr(sighash, execdata, tx, 0, SIGHASH_DEFAULT, SigVersion::P2MR_ECC, txdata, MissingDataBehavior::ASSERT_FAIL));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
