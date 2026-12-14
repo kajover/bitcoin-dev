@@ -365,4 +365,21 @@ BOOST_AUTO_TEST_CASE(sighash_pqc_hash_type)
     BOOST_CHECK(SignatureHashSchnorr(sighash, execdata, tx, 0, SIGHASH_DEFAULT, SigVersion::P2MR_ECC, txdata, MissingDataBehavior::ASSERT_FAIL));
 }
 
+/** Every script verification flag is accounted for in policy: it is a standard flag, one of the
+ *  P2MR consensus flags that the mempool takes from the block flags, or one of HashCover's, which
+ *  it adds once the deployment is active for the next block. A consensus flag in none of the three
+ *  would be enforced in blocks and skipped in the mempool. */
+BOOST_AUTO_TEST_CASE(policy_flag_mask_is_complete)
+{
+    for (uint8_t bit{0}; bit < static_cast<uint8_t>(SCRIPT_VERIFY_END_MARKER); ++bit) {
+        const script_verify_flags flag{static_cast<script_verify_flag_name>(bit)};
+        // SIGPUSHONLY is no rule of blocks or of the mempool.
+        if (flag == SCRIPT_VERIFY_SIGPUSHONLY) continue;
+        const int groups{int{!!(flag & STANDARD_SCRIPT_VERIFY_FLAGS)} + int{!!(flag & P2MR_SCRIPT_VERIFY_FLAGS)} + int{!!(flag & HASHCOVER_SCRIPT_VERIFY_FLAGS)}};
+        BOOST_CHECK_MESSAGE(groups == 1, "script verification flag " << int{bit} << " is in " << groups << " of the standard, P2MR and HashCover flags: add it to one in policy/policy.h");
+    }
+    // The flags that the P2MR deployment and the Tripwire add to blocks.
+    BOOST_CHECK(P2MR_SCRIPT_VERIFY_FLAGS == (SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_P2MR_ECC_DISABLED));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
